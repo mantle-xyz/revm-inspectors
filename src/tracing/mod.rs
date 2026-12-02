@@ -3,25 +3,29 @@ use crate::{
     tracing::{
         arena::PushTraceKind,
         types::{
-            CallKind, CallTraceNode, RecordedMemory, StorageChange, StorageChangeReason,
+            CallKind, CallTraceNode, RecordedMemory, StepDelta, StorageChange, StorageChangeReason,
             TraceMemberOrder,
         },
         utils::gas_used,
     },
 };
 use alloc::{boxed::Box, vec::Vec};
-use core::{borrow::Borrow, mem};
+use alloy_rpc_types_trace::parity::StorageDelta;
+use core::{borrow::Borrow, mem, ops::Range};
 use revm::{
     bytecode::opcode::{self, OpCode},
     context::{JournalTr, LocalContextTr},
-    context_interface::{Cfg, ContextTr},
+    context_interface::{
+        result::{ExecutionResult, HaltReason, HaltReasonTr, OutOfGasError},
+        Cfg, ContextTr, Transaction,
+    },
     inspector::JournalExt,
     interpreter::{
         interpreter_types::{Immediates, Jumps, LoopControl, ReturnData, RuntimeFlag},
-        CallInput, CallInputs, CallOutcome, CallScheme, CreateInputs, CreateOutcome, Interpreter,
-        InterpreterResult,
+        CallInput, CallInputs, CallOutcome, CallScheme, CreateInputs, CreateOutcome,
+        InstructionResult, Interpreter, InterpreterResult,
     },
-    primitives::{hardfork::SpecId, Address, Bytes, Log, B256, U256},
+    primitives::{hardfork::SpecId, Address, Bytes, Log, TxKind, B256, U256},
     Inspector, JournalEntry,
 };
 
@@ -460,6 +464,14 @@ impl TracingInspector {
         // that not a known constant.
         let op = OpCode::new_or_unknown(interp.bytecode.opcode());
 
+        if self.config.record_step_deltas {
+            self.finish_call_step(interp);
+            if self.budget.exceeded() {
+                self.record_step_end = false;
+                return;
+            }
+        }
+
         let record = self.config.should_record_opcode(op)
             && self.config.step_limit.is_none_or(|limit| self.recorded_steps < limit.get());
         self.record_step_end = record;
@@ -497,6 +509,9 @@ impl TracingInspector {
             || self.config.record_stack_snapshots.is_full()
         {
             Some(interp.stack.data().as_slice().into())
+        } else if self.config.record_stack_snapshots.is_top() {
+            let top = interp.stack.data().last().map(core::slice::from_ref).unwrap_or_default();
+            Some(top.into())
         } else {
             None
         };
@@ -554,6 +569,53 @@ impl TracingInspector {
         });
 
         node.ordering.push(TraceMemberOrder::Step(step_idx));
+
+        if self.config.record_step_deltas {
+            let write_range = memory_write_range(op.get(), interp.stack.data());
+            let store = storage_write(op.get(), interp.stack.data());
+            if write_range.is_some()
+                || store.is_some()
+                || node.trace.steps[step_idx].is_call_like_op()
+            {
+                node.trace.step_deltas.push(StepDelta {
+                    step: step_idx,
+                    store,
+                    write_range,
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
+    /// Completes the delta of the last step if it is a call-like step whose frame returned.
+    ///
+    /// The result of a CALL or CREATE is pushed to the stack, the returned data copied into
+    /// memory and the unused gas returned only after `step_end`, once the parent interpreter
+    /// resumes, so this runs at the start of its next step.
+    fn finish_call_step(&mut self, interp: &Interpreter) {
+        let trace_idx = self.last_trace_idx();
+        let trace = &mut self.traces.arena[trace_idx].trace;
+        let step_idx = trace.steps.len().wrapping_sub(1);
+        let Some((step, delta)) = trace.steps.last_mut().zip(trace.step_deltas.last_mut()) else {
+            return;
+        };
+        if delta.step != step_idx
+            || !step.is_call_like_op()
+            || step.is_error()
+            || delta.gas_remaining_after.is_some()
+        {
+            return;
+        }
+
+        delta.gas_remaining_after = Some(interp.gas.remaining());
+        if step.push_stack.is_some() {
+            step.push_stack = Some(interp.stack.data().last().copied().into_iter().collect());
+        }
+        // CALL only overwrites the returned bytes; the rest of its output buffer is unchanged.
+        if let Some(range) = &mut delta.write_range {
+            range.end = range.start + range.len().min(interp.return_data.buffer().len());
+        }
+        delta.record_memory_write(&interp.memory.borrow().context_memory(), &mut self.budget);
     }
 
     /// Fills the current trace with the output of a step.
@@ -573,7 +635,8 @@ impl TracingInspector {
 
         let trace_idx = self.last_trace_idx();
         let node = &mut self.traces.arena[trace_idx];
-        let step = node.trace.steps.last_mut().unwrap();
+        let step_idx = node.trace.steps.len() - 1;
+        let step = &mut node.trace.steps[step_idx];
 
         // See comments in `start_step`.
         debug_assert!(
@@ -645,7 +708,64 @@ impl TracingInspector {
         }
 
         // set the status
-        step.status = interp.bytecode.action().as_ref().and_then(|i| i.instruction_result())
+        step.status = interp.bytecode.action().as_ref().and_then(|i| i.instruction_result());
+
+        // Call-like steps write memory only once the parent frame resumes, see
+        // `finish_call_step`.
+        if self.config.record_step_deltas && !step.is_error() && !step.is_call_like_op() {
+            // Gas credits, such as EIP-8037 storage restoration, cannot be recovered from the
+            // saturated unsigned gas cost.
+            let gas_remaining_after =
+                (interp.gas.remaining() > step.gas_remaining).then_some(interp.gas.remaining());
+            if gas_remaining_after.is_some()
+                && node.trace.step_deltas.last().is_none_or(|delta| delta.step != step_idx)
+            {
+                node.trace.step_deltas.push(StepDelta { step: step_idx, ..Default::default() });
+            }
+            if let Some(delta) =
+                node.trace.step_deltas.last_mut().filter(|delta| delta.step == step_idx)
+            {
+                delta.gas_remaining_after = gas_remaining_after;
+                delta.record_memory_write(
+                    &interp.memory.borrow().context_memory(),
+                    &mut self.budget,
+                );
+            }
+        }
+    }
+
+    /// Restores a root omitted when revm halts during runtime gas charging, before its hooks run.
+    pub(crate) fn recover_runtime_oog_root<H: HaltReasonTr>(
+        &mut self,
+        tx: &impl Transaction,
+        result: &ExecutionResult<H>,
+    ) {
+        // The arena starts with a default root. After execution, call_end/create_end have set
+        // its status if the root was recorded, even when it executed no opcodes.
+        if self.traces.arena[0].trace.status.is_some()
+            || !matches!(result, ExecutionResult::Halt { reason, .. }
+                if reason == &H::from(HaltReason::OutOfGas(OutOfGasError::Basic)))
+        {
+            return;
+        }
+
+        let (kind, address) = match tx.kind() {
+            TxKind::Call(address) => (CallKind::Call, address),
+            TxKind::Create => (CallKind::Create, tx.caller().create(tx.nonce())),
+        };
+        self.traces.arena[0].trace = CallTrace {
+            caller: tx.caller(),
+            address,
+            kind,
+            value: tx.value(),
+            data: if self.config.record_inputs { tx.input().clone() } else { Bytes::new() },
+            gas_limit: tx.gas_limit(),
+            gas_used: result.tx_gas_used(),
+            status: Some(InstructionResult::OutOfGas),
+            ..Default::default()
+        };
+        // Do not guess the execution spec from the halt or its gas accounting. The normal
+        // hooks did not run, and the transaction result does not identify the active fork.
     }
 }
 
@@ -656,6 +776,9 @@ where
     fn initialize_interp(&mut self, interp: &mut Interpreter, context: &mut CTX) {
         if self.spec_id.is_none() {
             self.spec_id = Some(interp.runtime_flag.spec_id());
+        }
+        if self.config.record_bytecode {
+            self.last_trace().trace.bytecode = Some(interp.bytecode.original_bytes());
         }
         self.budget.check_and_halt(context, interp);
     }
@@ -778,11 +901,27 @@ where
 
     fn create_end(
         &mut self,
-        _context: &mut CTX,
-        _inputs: &CreateInputs,
+        context: &mut CTX,
+        inputs: &CreateInputs,
         outcome: &mut CreateOutcome,
     ) {
+        let trace_idx = self.last_trace_idx();
         self.fill_trace_on_call_end(&outcome.result, outcome.address);
+
+        // revm returns a creation whose creator nonce cannot be incremented as a successful return
+        // without an address, keeping its gas unspent.
+        let nonce_overflow = outcome.address.is_none()
+            && outcome.result.result == InstructionResult::Return
+            && context
+                .journal_ref()
+                .evm_state()
+                .get(&inputs.caller())
+                .is_some_and(|account| account.info.nonce == u64::MAX);
+        if nonce_overflow {
+            let trace = &mut self.traces.arena[trace_idx].trace;
+            trace.status = Some(InstructionResult::NonceOverflow);
+            trace.success = false;
+        }
     }
 
     fn selfdestruct(&mut self, contract: Address, target: Address, value: U256) {
@@ -856,5 +995,37 @@ impl CallInputExt for CallInputs {
                 .unwrap_or_default(),
             CallInput::Bytes(bytes) => bytes.clone(),
         }
+    }
+}
+
+/// Returns the memory range whose contents after execution the opcode reports, derived from its
+/// inputs on the stack.
+///
+/// This is the range the opcode writes, or for `MLOAD` the word it reads, as in Parity's `vmTrace`.
+fn memory_write_range(op: u8, stack: &[U256]) -> Option<Range<usize>> {
+    let back = |index: usize| {
+        stack.get(stack.len().checked_sub(index + 1)?).and_then(|v| usize::try_from(*v).ok())
+    };
+    let (offset, size) = match op {
+        opcode::MLOAD | opcode::MSTORE => (back(0)?, 32),
+        opcode::MSTORE8 => (back(0)?, 1),
+        opcode::CALLDATACOPY | opcode::CODECOPY | opcode::RETURNDATACOPY | opcode::MCOPY => {
+            (back(0)?, back(2)?)
+        }
+        opcode::EXTCODECOPY => (back(1)?, back(3)?),
+        opcode::CALL | opcode::CALLCODE => (back(5)?, back(6)?),
+        opcode::DELEGATECALL | opcode::STATICCALL => (back(4)?, back(5)?),
+        _ => return None,
+    };
+    (size != 0).then_some(offset..offset.checked_add(size)?)
+}
+
+/// Returns the storage write of an `SSTORE`, derived from its inputs on the stack.
+///
+/// This is independent of the journal, which has no entry for a warm write of the unchanged value.
+fn storage_write(op: u8, stack: &[U256]) -> Option<StorageDelta> {
+    match (op, stack) {
+        (opcode::SSTORE, [.., val, key]) => Some(StorageDelta { key: *key, val: *val }),
+        _ => None,
     }
 }

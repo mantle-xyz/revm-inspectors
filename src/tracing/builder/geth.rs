@@ -30,7 +30,7 @@ pub(crate) type StackSnapshots = vec::IntoIter<Option<Box<[U256]>>>;
 /// A frame awaiting tree assembly, with visibility inherited by children in the forward pass.
 struct PendingCallFrame<T> {
     /// Whether this call and its ancestors permit descendant logs. Independent of whether
-    /// the frame itself contains logs; root-frame logs retain their existing special handling.
+    /// the frame itself contains logs.
     logs_visible: bool,
     frame: T,
 }
@@ -268,10 +268,8 @@ impl<'a> GethTraceBuilder<'a> {
         // traces are identified by their index in the arena
         // so we can populate the call frame tree by walking up the call tree
         let mut call_frames = Vec::with_capacity(self.nodes.len());
-        call_frames.push(PendingCallFrame {
-            logs_visible: include_logs && !main_trace_node.trace.is_error(),
-            frame: root_call_frame,
-        });
+        call_frames
+            .push(PendingCallFrame { logs_visible: root_logs_visible, frame: root_call_frame });
 
         for trace in self.nodes.iter().skip(1) {
             // Parents precede their children, so inherit log visibility without walking back
@@ -489,9 +487,8 @@ impl<'a> GethTraceBuilder<'a> {
 
         // only the root frame's own fields are needed, its children are assembled below
         let mut top_call = {
-            // a failed root drops its own logs, like geth_call_traces
-            let mut root = self.nodes[0]
-                .geth_empty_call_frame(include_logs && !self.nodes[0].trace.is_error());
+            let root_logs_visible = include_logs && !self.nodes[0].trace.is_error();
+            let mut root = self.nodes[0].geth_empty_call_frame(root_logs_visible);
             root.gas_used = U256::from(gas_used);
             Some(root)
         };

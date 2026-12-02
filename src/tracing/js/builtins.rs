@@ -1,43 +1,51 @@
 //! Builtin functions
 
+use crate::tracing::types::CallKind;
 use alloc::{borrow::Cow, format, string::ToString, vec::Vec};
-use alloy_primitives::{hex, map::HashSet, Address, FixedBytes, B256, U256};
+use alloy_primitives::{hex, map::HashSet, Address, FixedBytes, B256};
 use boa_engine::{
-    builtins::{array_buffer::ArrayBuffer, typed_array::TypedArray},
+    builtins::{
+        array_buffer::ArrayBuffer,
+        typed_array::{TypedArray, TypedArrayKind},
+    },
     js_string,
-    object::builtins::{JsArray, JsArrayBuffer, JsTypedArray, JsUint8Array},
+    object::builtins::{AlignedVec, JsArray, JsArrayBuffer, JsTypedArray, JsUint8Array},
     property::PropertyDescriptor,
     Context, JsArgs, JsData, JsError, JsNativeError, JsResult, JsString, JsValue, NativeFunction,
     Source,
 };
 use boa_gc::{empty_trace, Finalize, Trace};
 use core::borrow::Borrow;
+use ruint::aliases::U256;
 
 /// Converts the given `JsValue` to a `serde_json::Value`.
 ///
-/// Serialization goes through `JSON.stringify` so that `toJSON` properties are honoured, which
-/// is what lets a big integer come out as a decimal string. Boa's own `to_json` is the
-/// fallback; if it fails too, the `JSON.stringify` error is reported, being the informative
-/// one - a circular structure names itself there and not in the fallback.
+/// This first attempts to use the built-in `JSON.stringify` function to convert the value to a JSON
+///
+/// If that fails it uses boa's to_json function to convert the value to a JSON object
+///
+/// We use `JSON.stringify` so that `toJSON` properties are used when converting the value to JSON,
+/// this ensures the `bigint` is serialized properly.
 pub(crate) fn to_serde_value(val: JsValue, ctx: &mut Context) -> JsResult<serde_json::Value> {
-    let stringify_err = match json_stringify(val.clone(), ctx) {
-        Ok(json) => {
-            let json = json.to_std_string().map_err(|err| {
-                JsError::from_native(
-                    JsNativeError::error()
-                        .with_message(format!("failed to convert JSON to string: {err}")),
-                )
-            })?;
-            return serde_json::from_str(&json).map_err(|err| {
-                JsError::from_native(
-                    JsNativeError::error().with_message(format!("failed to parse JSON: {err}")),
-                )
-            });
-        }
-        Err(err) => err,
-    };
-
-    val.to_json(ctx)?.ok_or(stringify_err)
+    if let Ok(json) = json_stringify(val.clone(), ctx) {
+        let json = json.to_std_string().map_err(|err| {
+            JsError::from_native(
+                JsNativeError::error()
+                    .with_message(format!("failed to convert JSON to string: {err}")),
+            )
+        })?;
+        serde_json::from_str(&json).map_err(|err| {
+            JsError::from_native(
+                JsNativeError::error().with_message(format!("failed to parse JSON: {err}")),
+            )
+        })
+    } else {
+        val.to_json(ctx)?.ok_or_else(|| {
+            JsError::from_native(
+                JsNativeError::error().with_message("failed to convert JsValue to JSON"),
+            )
+        })
+    }
 }
 
 /// Attempts to use the global `JSON` object to stringify the given value.
@@ -172,10 +180,13 @@ pub(crate) fn register_builtins(ctx: &mut Context) -> JsResult<()> {
     ctx.eval(Source::from_bytes(
         br#"
 BigInt.prototype.toJSON = function() { return this.toString(); };
-BigInt.prototype.equals = function(other) { return this == other; };
+BigInt.prototype.equals = function(other) { return BigInt(BigInt.prototype.toString.call(this)) === BigInt(other); };
 BigInt.prototype.toJSNumber = function() { return Number(this); };
-BigInt.prototype.plus = function(other) { return this + BigInt(other); };
-BigInt.prototype.minus = function(other) { return this - BigInt(other); };
+BigInt.prototype.valueOf = function() { return Number(BigInt.prototype.toString.call(this)); };
+BigInt.prototype.add = function(other) { return BigInt(BigInt.prototype.toString.call(this)) + BigInt(other); };
+BigInt.prototype.subtract = function(other) { return BigInt(BigInt.prototype.toString.call(this)) - BigInt(other); };
+BigInt.prototype.plus = BigInt.prototype.add;
+BigInt.prototype.minus = BigInt.prototype.subtract;
 "#,
     ))?;
     ctx.register_global_builtin_callable(
@@ -209,6 +220,11 @@ pub(crate) fn bytes_from_value(val: JsValue, context: &mut Context) -> JsResult<
     if let Some(obj) = val.as_object() {
         if obj.is::<TypedArray>() {
             let array: JsTypedArray = JsTypedArray::from_object(obj)?;
+            if array.kind() == Some(TypedArrayKind::Uint8) {
+                if let Some(bytes) = uint8_array_bytes(&array, context)? {
+                    return Ok(bytes);
+                }
+            }
             let len = array.length(context)?;
             let mut buf = Vec::with_capacity(len);
             for i in 0..len {
@@ -246,6 +262,35 @@ pub(crate) fn bytes_from_value(val: JsValue, context: &mut Context) -> JsResult<
     ))
 }
 
+/// Copies the viewed bytes of a `Uint8Array` directly out of its buffer.
+///
+/// Returns `None` if the buffer is not a plain, attached `ArrayBuffer`, in which case the caller
+/// falls back to reading the elements one by one.
+fn uint8_array_bytes(array: &JsTypedArray, context: &mut Context) -> JsResult<Option<Vec<u8>>> {
+    let Some(buffer) = array.buffer(context)?.as_object() else {
+        return Ok(None);
+    };
+    let Ok(buffer) = JsArrayBuffer::from_object(buffer) else {
+        return Ok(None);
+    };
+    let offset = array.byte_offset(context)?;
+    let len = array.byte_length(context)?;
+    let Some(data) = buffer.data() else {
+        return Ok(None);
+    };
+    Ok(data.get(offset..offset + len).map(<[u8]>::to_vec))
+}
+
+/// Converts a buffer type value to an address, see [`bytes_from_value`] and [`bytes_to_address`].
+pub(crate) fn address_from_value(val: JsValue, context: &mut Context) -> JsResult<Address> {
+    Ok(bytes_to_address(&bytes_from_value(val, context)?))
+}
+
+/// Converts a buffer type value to a word, see [`bytes_from_value`] and [`bytes_to_b256`].
+pub(crate) fn b256_from_value(val: JsValue, context: &mut Context) -> JsResult<B256> {
+    Ok(bytes_to_b256(&bytes_from_value(val, context)?))
+}
+
 /// Create a new [JsUint8Array] array buffer from the address' bytes.
 pub(crate) fn address_to_uint8_array(
     addr: Address,
@@ -276,6 +321,28 @@ where
     I: IntoIterator<Item = u8>,
 {
     to_uint8_array(bytes, context).map(Into::into)
+}
+
+/// Create a new [JsUint8Array] object that takes ownership of an already collected byte block.
+pub(crate) fn uint8_array_from_block(
+    bytes: AlignedVec<u8>,
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let buffer = JsArrayBuffer::from_byte_block(bytes, context)?;
+    JsUint8Array::from_array_buffer(buffer, context).map(Into::into)
+}
+
+/// Returns the JS string of the given call kind without allocating.
+pub(crate) fn call_kind_js_string(kind: CallKind) -> JsString {
+    match kind {
+        CallKind::Call => js_string!("CALL"),
+        CallKind::StaticCall => js_string!("STATICCALL"),
+        CallKind::CallCode => js_string!("CALLCODE"),
+        CallKind::DelegateCall => js_string!("DELEGATECALL"),
+        CallKind::AuthCall => js_string!("AUTHCALL"),
+        CallKind::Create => js_string!("CREATE"),
+        CallKind::Create2 => js_string!("CREATE2"),
+    }
 }
 
 /// Converts a slice of bytes to an address.
@@ -428,7 +495,7 @@ pub(crate) fn slice(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResul
 
     let buf = bytes_from_value(val, ctx)?;
     // Test the floats before converting: `f64 as usize` saturates, so `-1.0` would silently
-    // become `0` and return a slice geth rejects. `MemoryRef::slice` guards the same way.
+    // become `0` and return a slice geth rejects. `log.memory.slice` guards the same way.
     let start_f64 = args.get_or_undefined(1).to_numeric_number(ctx)?;
     let end_f64 = args.get_or_undefined(2).to_numeric_number(ctx)?;
     let start = start_f64 as usize;
@@ -527,6 +594,24 @@ mod tests {
             assert!(result.is_object(), "Result should be a BigInteger object for value {value}");
             let result_str = result.to_string(&mut ctx).unwrap().to_std_string().unwrap();
             assert_eq!(result_str, expected, "BigInt conversion failed for {value}");
+        }
+
+        // Values above 64 and 128 bits take different construction paths
+        for value in [
+            U256::from(u64::MAX) + U256::from(1),
+            U256::from(u128::MAX),
+            U256::from(u128::MAX) + U256::from(1),
+            U256::from_limbs([
+                0x0123456789abcdef,
+                0xfedcba9876543210,
+                0x13579bdf2468ace0,
+                0xabcdef0123456789,
+            ]),
+            U256::MAX,
+        ] {
+            let result = to_bigint(value, &mut ctx).unwrap();
+            let result_str = result.to_string(&mut ctx).unwrap().to_std_string().unwrap();
+            assert_eq!(result_str, value.to_string(), "BigInt conversion failed for {value}");
         }
 
         // Test that the result can be used in JavaScript operations
@@ -873,6 +958,60 @@ mod tests {
         let result =
             ctx.eval(Source::from_bytes(b"bigInt(10).minus(bigInt(3)).toString()")).unwrap();
         assert_eq!(result.to_string(&mut ctx).unwrap().to_std_string().unwrap(), "7");
+    }
+
+    #[test]
+    fn test_bigint_geth_arithmetic_and_value_of() {
+        let mut ctx = Context::default();
+        register_builtins(&mut ctx).unwrap();
+
+        let result = ctx
+            .eval(Source::from_bytes(b"bigInt('9007199254740993').add(2).subtract(1).toString()"))
+            .unwrap();
+        assert_eq!(
+            result.to_string(&mut ctx).unwrap().to_std_string().unwrap(),
+            "9007199254740994"
+        );
+
+        let result =
+            ctx.eval(Source::from_bytes(b"BigInt(7).add('3').subtract(2).toString()")).unwrap();
+        assert_eq!(result.to_string(&mut ctx).unwrap().to_std_string().unwrap(), "8");
+
+        let result = ctx
+            .eval(Source::from_bytes(
+                b"[typeof 42n.valueOf(), 42n.valueOf(), Object(7n).valueOf()]",
+            ))
+            .unwrap();
+        assert_eq!(
+            result.to_json(&mut ctx).unwrap().unwrap(),
+            serde_json::json!(["number", 42.0, 7.0])
+        );
+    }
+
+    #[test]
+    fn test_bigint_geth_radix_constructor() {
+        let mut ctx = Context::default();
+        register_builtins(&mut ctx).unwrap();
+
+        let result = ctx.eval(Source::from_bytes(
+            b"[bigInt('ff', 16).toString(), bigInt('-101', 2).toString(), bigInt('z', 36).toString(), bigInt().toString()]",
+        )).unwrap();
+        assert_eq!(
+            result.to_json(&mut ctx).unwrap().unwrap(),
+            serde_json::json!(["255", "-5", "35", "0"])
+        );
+
+        let result = ctx
+            .eval(Source::from_bytes(
+                b"bigInt('ffffffffffffffffffffffffffffffff', 16).toString(16)",
+            ))
+            .unwrap();
+        assert_eq!(
+            result.to_string(&mut ctx).unwrap().to_std_string().unwrap(),
+            "ffffffffffffffffffffffffffffffff"
+        );
+
+        assert!(ctx.eval(Source::from_bytes(b"bigInt('fg', 16)")).is_err());
     }
 
     #[test]

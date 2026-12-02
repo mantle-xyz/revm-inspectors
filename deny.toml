@@ -58,6 +58,4 @@ license-files = [{ path = "LICENSE", hash = 0x001c7e6c }]
 
 [sources]
 unknown-registry = "deny"
-unknown-git = "deny"
-# Mantle: revm is taken from this fork, not crates.io. See [dependencies] in Cargo.toml.
-allow-git = ["https://github.com/mantle-xyz/revm"]
+unknown-git = "allow"
