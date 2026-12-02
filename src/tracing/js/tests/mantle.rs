@@ -821,31 +821,6 @@ fn test_hook_failure_is_reported_as_a_js_error() {
     assert!(!msg.contains('\n'), "{msg}");
 }
 
-/// `result` and `setup` failures are reported like hook failures: one line, led by the
-/// thrown error's own kind and naming the function, without Boa's multi-line backtrace.
-#[test]
-fn test_result_and_setup_failures_are_single_line() {
-    let code = r#"{step: function() {}, fault: function() {},
-        result: function() { while (true) {} }}"#;
-    let err = try_run_trace(code, None, None, 1_000_000).expect_err("loop limit in result");
-    assert!(matches!(err, JsInspectorError::JsError(_)), "got {err:?}");
-    let msg = err.to_string();
-    assert!(msg.starts_with("RangeError: "), "{msg}");
-    assert!(msg.contains("in server-side tracer function 'result'"), "{msg}");
-    assert!(!msg.contains('\n'), "{msg}");
-
-    let code = r#"{setup: function() { null.x }, step: function() {}, fault: function() {},
-        result: function() { return null }}"#;
-    let err = JsInspector::new(code.to_string(), serde_json::Value::Null)
-        .map(|_| ())
-        .expect_err("a throwing setup must fail");
-    assert!(matches!(err, JsInspectorError::SetupCallFailed(_)), "got {err:?}");
-    let msg = err.to_string();
-    assert!(msg.starts_with("failed to call setup(): TypeError: "), "{msg}");
-    assert!(msg.contains("in server-side tracer function 'setup'"), "{msg}");
-    assert!(!msg.contains('\n'), "{msg}");
-}
-
 /// A hook failure keeps the thrown error's own kind and drops Boa's backtrace, so the message
 /// is a single line led by that kind, like go-ethereum's.
 #[test]
@@ -1232,128 +1207,6 @@ fn test_slice_builtin() {
     );
 }
 
-/// Runs a tracer whose inspector carries the given timeout, returning what `result()` reports.
-fn run_trace_with_timeout(
-    code: &str,
-    timeout: Duration,
-) -> Result<serde_json::Value, JsInspectorError> {
-    // PUSH1 1, PUSH1 1, STOP — three steps, so the step hook runs.
-    run_bytecode_with_timeout(code, hex!("6001600100").into(), 1_000_000, timeout).0
-}
-
-/// Like [`run_trace_with_timeout`] on the given bytecode, also returning the gas the
-/// transaction used.
-fn run_bytecode_with_timeout(
-    code: &str,
-    bytecode: Bytes,
-    gas_limit: u64,
-    timeout: Duration,
-) -> (Result<serde_json::Value, JsInspectorError>, u64) {
-    let addr = Address::repeat_byte(0x01);
-    let mut db = CacheDB::new(EmptyDB::default());
-    db.insert_account_info(
-        Address::ZERO,
-        AccountInfo { balance: U256::from(1e18), ..Default::default() },
-    );
-    db.insert_account_info(
-        addr,
-        AccountInfo { code: Some(Bytecode::new_legacy(bytecode)), ..Default::default() },
-    );
-
-    let insp =
-        JsInspector::new(code.to_string(), serde_json::Value::Null).unwrap().with_timeout(timeout);
-    let mut evm = revm::Context::mainnet()
-        .modify_cfg_chained(|cfg| cfg.spec = SpecId::CANCUN)
-        .with_db(db)
-        .build_mainnet_with_inspector(insp);
-    let res = evm
-        .inspect_tx(TxEnv {
-            gas_price: 1024,
-            gas_limit,
-            kind: TransactTo::Call(addr),
-            ..Default::default()
-        })
-        .expect("pass without error");
-    let gas_used = res.result.tx_gas_used();
-    let (ctx, inspector) = evm.ctx_inspector();
-    (inspector.json_result(res, ctx.tx(), ctx.block(), ctx.db_ref()), gas_used)
-}
-
-/// Past the deadline the EVM stops too, as geth cancels it, whether or not the tracer has a
-/// `step` hook: otherwise an endless loop runs on until it exhausts its gas.
-#[test]
-fn test_timeout_stops_the_evm() {
-    // JUMPDEST, PUSH1 0, JUMP: loops until out of gas.
-    let looping = bytes!("5b600056");
-    for code in [
-        r#"{step:function(){},fault:function(){},result:function(){return 1}}"#,
-        r#"{fault:function(){},result:function(){return 1}}"#,
-    ] {
-        let (res, gas_used) =
-            run_bytecode_with_timeout(code, looping.clone(), 1_000_000, Duration::ZERO);
-        assert!(matches!(res, Err(JsInspectorError::Timeout)), "{code}: got {res:?}");
-        assert!(gas_used < 22_000, "{code}: ran on to use {gas_used} gas");
-    }
-}
-
-/// A hook that threw leaves the EVM running; the deadline must still stop it, here in a child
-/// that loops forever, while the trace reports the hook's error.
-#[test]
-fn test_timeout_stops_the_evm_after_a_hook_error() {
-    // The root calls itself with all its gas; the child (CALLER == ADDRESS) loops forever.
-    let code = bytes!("33301460" "0f57" "5f5f5f5f5f" "305af100" "5b600f56");
-    let tracer = r#"{step: function(log) { if (log.op.toString() == "CALL") throw new Error("boom") },
-        fault: function() {}, result: function() { return 1 }}"#;
-    let gas_limit = 30_000_000;
-    let (res, gas_used) =
-        run_bytecode_with_timeout(tracer, code, gas_limit, Duration::from_millis(50));
-    let err = res.unwrap_err();
-    assert!(err.to_string().starts_with("Error: boom"), "{err}");
-    // The whole loop takes seconds; 50 ms of it uses a small fraction of the gas.
-    assert!(gas_used < gas_limit / 2, "the child ran on to use {gas_used} gas");
-}
-
-#[test]
-fn test_timeout_already_past_reports_execution_timeout() {
-    let code = r#"{step:function(){},fault:function(){},result:function(){return 1}}"#;
-    // A zero timeout is already past by the time the first step runs.
-    let err = run_trace_with_timeout(code, Duration::ZERO).unwrap_err();
-    assert!(matches!(err, JsInspectorError::Timeout), "got {err:?}");
-    assert_eq!(err.to_string(), "execution timeout");
-}
-
-#[test]
-fn test_generous_timeout_does_not_fire() {
-    let code = r#"{step:function(){},fault:function(){},result:function(){return 1}}"#;
-    let res = run_trace_with_timeout(code, Duration::from_secs(60)).unwrap();
-    assert_eq!(res, json!(1));
-}
-
-/// `fuse` readies the inspector for the next transaction of a block, so the clock restarts.
-#[test]
-fn test_fuse_restarts_the_timeout() {
-    let code = r#"{step:function(){},fault:function(){},result:function(){return 1}}"#;
-    let mut insp = JsInspector::new(code.to_string(), serde_json::Value::Null)
-        .unwrap()
-        .with_timeout(Duration::ZERO);
-    assert!(insp.deadline_exceeded());
-    insp.timeout = Some(Duration::from_secs(60));
-    insp.fuse().unwrap();
-    assert!(!insp.timed_out);
-    assert!(!insp.deadline_exceeded());
-}
-
-#[test]
-fn test_timeout_is_carried_across_try_clone() {
-    let code = r#"{step:function(){},fault:function(){},result:function(){return 1}}"#;
-    let insp = JsInspector::new(code.to_string(), serde_json::Value::Null)
-        .unwrap()
-        .with_timeout(Duration::from_secs(42));
-    let cloned = insp.try_clone().unwrap();
-    assert_eq!(cloned.timeout, Some(Duration::from_secs(42)));
-    assert!(cloned.deadline.is_some());
-}
-
 /// Runs `outer` with slot 0 of every listed account preset to 1, returning one
 /// `depth:op:refund` entry per step.
 fn refund_steps(accounts: &[(Address, Vec<u8>)], outer: Address) -> Vec<String> {
@@ -1551,8 +1404,8 @@ fn test_fault_sees_the_step_log_of_its_instruction() {
     assert_eq!(res, json!([["JUMP", 978997]]));
 }
 
-/// An instruction rejected while metering hands its error to `step`, worded as geth words
-/// it, and does not reach `fault`.
+/// An instruction rejected while metering hands its error to `step` and does not reach
+/// `fault`. The wording is upstream's; geth's stack errors also carry the sizes involved.
 #[test]
 fn test_step_reports_errors_raised_before_execution() {
     let code = r#"{errors: [], faults: 0,
@@ -1561,10 +1414,10 @@ fn test_step_reports_errors_raised_before_execution() {
         result: function() { return [this.errors, this.faults] }}"#;
     // ADD on an empty stack.
     let res = run_trace(code, Some(bytes!("01")), false);
-    assert_eq!(res, json!([["stack underflow (0 <=> 2)"], 0]));
+    assert_eq!(res, json!([["stack underflow"], 0]));
     // 1025 PUSH0s: the last one overflows the stack.
     let res = run_trace(code, Some(vec![0x5f; 1025].into()), false);
-    assert_eq!(res, json!([["stack limit reached 1024 (1023)"], 0]));
+    assert_eq!(res, json!([["Out of stack"], 0]));
     // PUSH1 with only 2 gas left after the intrinsic cost.
     let res = run_trace_with_gas(code, Some(bytes!("6001")), false, 21_002);
     assert_eq!(res, json!([["out of gas"], 0]));

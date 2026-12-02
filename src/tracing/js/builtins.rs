@@ -20,29 +20,32 @@ use ruint::aliases::U256;
 
 /// Converts the given `JsValue` to a `serde_json::Value`.
 ///
-/// Serialization goes through `JSON.stringify` so that `toJSON` properties are honoured, which
-/// is what lets a big integer come out as a decimal string. Boa's own `to_json` is the
-/// fallback; if it fails too, the `JSON.stringify` error is reported, being the informative
-/// one - a circular structure names itself there and not in the fallback.
+/// This first attempts to use the built-in `JSON.stringify` function to convert the value to a JSON
+///
+/// If that fails it uses boa's to_json function to convert the value to a JSON object
+///
+/// We use `JSON.stringify` so that `toJSON` properties are used when converting the value to JSON,
+/// this ensures the `bigint` is serialized properly.
 pub(crate) fn to_serde_value(val: JsValue, ctx: &mut Context) -> JsResult<serde_json::Value> {
-    let stringify_err = match json_stringify(val.clone(), ctx) {
-        Ok(json) => {
-            let json = json.to_std_string().map_err(|err| {
-                JsError::from_native(
-                    JsNativeError::error()
-                        .with_message(format!("failed to convert JSON to string: {err}")),
-                )
-            })?;
-            return serde_json::from_str(&json).map_err(|err| {
-                JsError::from_native(
-                    JsNativeError::error().with_message(format!("failed to parse JSON: {err}")),
-                )
-            });
-        }
-        Err(err) => err,
-    };
-
-    val.to_json(ctx)?.ok_or(stringify_err)
+    if let Ok(json) = json_stringify(val.clone(), ctx) {
+        let json = json.to_std_string().map_err(|err| {
+            JsError::from_native(
+                JsNativeError::error()
+                    .with_message(format!("failed to convert JSON to string: {err}")),
+            )
+        })?;
+        serde_json::from_str(&json).map_err(|err| {
+            JsError::from_native(
+                JsNativeError::error().with_message(format!("failed to parse JSON: {err}")),
+            )
+        })
+    } else {
+        val.to_json(ctx)?.ok_or_else(|| {
+            JsError::from_native(
+                JsNativeError::error().with_message("failed to convert JsValue to JSON"),
+            )
+        })
+    }
 }
 
 /// Attempts to use the global `JSON` object to stringify the given value.

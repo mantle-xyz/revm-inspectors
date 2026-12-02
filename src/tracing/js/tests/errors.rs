@@ -168,10 +168,10 @@ fn fault_follows_step_without_dropping_the_failed_instruction() {
         run_trace(script, Some(hex!("60ff56").into()), false),
         json!([["step", 0, null], ["step", 2, null], ["fault", 2, "invalid jump destination"]])
     );
-    // ADD with an empty stack; geth's stack errors carry the sizes involved.
+    // ADD with an empty stack.
     assert_eq!(
         run_trace(script, Some(hex!("01").into()), false),
-        json!([["step", 0, "stack underflow (0 <=> 2)"]])
+        json!([["step", 0, "stack underflow"]])
     );
 }
 

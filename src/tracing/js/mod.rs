@@ -27,7 +27,7 @@ use boa_engine::{
 };
 use core::sync::atomic::{AtomicBool, Ordering};
 use revm::{
-    bytecode::opcode::{self, OpCode},
+    bytecode::opcode,
     context::JournalTr,
     context_interface::{
         result::{ExecutionResult, HaltReasonTr, Output, ResultAndState},
@@ -39,12 +39,11 @@ use revm::{
         instructions::gas_table_spec,
         interpreter_types::{Jumps, LoopControl},
         CallInputs, CallOutcome, CallScheme, CreateInputs, CreateOutcome, FrameInput, Gas,
-        InstructionResult, Interpreter, InterpreterAction, InterpreterResult, STACK_LIMIT,
+        InstructionResult, Interpreter, InterpreterAction, InterpreterResult,
     },
     primitives::hardfork::SpecId,
     Database, DatabaseRef, Inspector,
 };
-use std::time::{Duration, Instant};
 
 pub use boa_engine::vm::RuntimeLimits;
 
@@ -65,11 +64,6 @@ pub const LOOP_ITERATION_LIMIT: u64 = 200_000;
 /// Once exceeded, the function will throw an error.
 /// Kept below Boa's default because recursive accessors also consume native stack space.
 pub const RECURSION_LIMIT: usize = 128;
-
-/// How many instructions run between checks of the trace deadline. Reading the clock on every
-/// instruction would cost more than most instructions do; this bounds how far past the deadline
-/// execution can run to a few microseconds.
-const DEADLINE_CHECK_INTERVAL: u32 = 1024;
 
 /// A javascript inspector that will delegate inspector functions to javascript functions
 ///
@@ -139,15 +133,6 @@ pub struct JsInspector {
     /// What the pending step's instruction is about to change in the state, so its `db` reads
     /// the state before it.
     pre_state: PreStepState,
-    /// The wall-clock limit for each traced transaction, carried across [`Self::try_clone`] and
-    /// restarted by [`Self::fuse`].
-    timeout: Option<Duration>,
-    /// The instant the current trace must stop by, derived from `timeout`.
-    deadline: Option<Instant>,
-    /// Instructions run since the deadline was last checked; see [`DEADLINE_CHECK_INTERVAL`].
-    steps_since_deadline_check: u32,
-    /// Set once the trace has been seen past its deadline.
-    timed_out: bool,
 }
 
 impl core::fmt::Debug for JsInspector {
@@ -246,10 +231,6 @@ impl JsInspector {
             interrupt: None,
             root_instruction_result: None,
             pre_state: PreStepState::default(),
-            timeout: None,
-            deadline: None,
-            steps_since_deadline_check: 0,
-            timed_out: false,
         })
     }
 
@@ -258,57 +239,12 @@ impl JsInspector {
         &self.config
     }
 
-    /// Sets a wall-clock limit for the trace and starts the clock now.
-    ///
-    /// Once the limit passes, the script is not called again, the EVM halts within a few
-    /// instructions, and [`Self::result`] reports `execution timeout`, matching go-ethereum's
-    /// `debug_trace*` timeout. A script that stays inside a single hook is not interrupted: Boa
-    /// has no way to interrupt running code, so the check can only run between hooks.
-    pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = Some(timeout);
-        self.deadline = Some(Instant::now() + timeout);
-        self
-    }
-
-    /// Whether the remaining hooks should be skipped: a hook has already thrown, or the trace has
-    /// run past its deadline, which is recorded here when first seen.
-    fn deadline_exceeded(&mut self) -> bool {
-        if self.hook_error.is_some() || self.timed_out {
-            return true;
-        }
-        self.timed_out = self.deadline.is_some_and(|deadline| Instant::now() >= deadline);
-        self.timed_out
-    }
-
-    /// Whether the EVM should stop because the trace is past its deadline, like geth's
-    /// `evm.Cancel()` on timeout. Called for every instruction whether or not the tracer has a
-    /// `step` hook, since the EVM can otherwise run on long after the script has stopped. A hook
-    /// that has already thrown keeps its error as the result, but the deadline still stops the EVM.
-    fn past_deadline(&mut self) -> bool {
-        let Some(deadline) = self.deadline else {
-            return false;
-        };
-        if self.timed_out {
-            return true;
-        }
-        let check = self.steps_since_deadline_check == 0;
-        self.steps_since_deadline_check =
-            (self.steps_since_deadline_check + 1) % DEADLINE_CHECK_INTERVAL;
-        self.timed_out = check && Instant::now() >= deadline;
-        self.timed_out
-    }
-
     /// Creates a fresh inspector from the same code and config, sharing the interrupt flag.
     pub fn try_clone(&self) -> Result<Self, JsInspectorError> {
         self.ensure_not_interrupted()?;
         let mut inspector = Self::new(self.code.clone(), self.config.clone())?;
         inspector.interrupt = self.interrupt.clone();
-        // The timeout's clock restarts, so a reused inspector applies the same limit afresh to
-        // each transaction, as go-ethereum does when tracing a block.
-        Ok(match self.timeout {
-            Some(timeout) => inspector.with_timeout(timeout),
-            None => inspector,
-        })
+        Ok(inspector)
     }
 
     /// Resets the inspector to its initial state so it can be used for the next transaction.
@@ -353,9 +289,6 @@ impl JsInspector {
         self.fault_step = FaultStep::default();
         self.root_instruction_result = None;
         self.pre_state = PreStepState::default();
-        self.deadline = self.timeout.map(|timeout| Instant::now() + timeout);
-        self.steps_since_deadline_check = 0;
-        self.timed_out = false;
         Ok(())
     }
 
@@ -410,13 +343,8 @@ impl JsInspector {
         DB: DatabaseRef,
         <DB as DatabaseRef>::Error: core::fmt::Display,
     {
-        // Past the deadline the script is not run again, as geth interrupts it on timeout.
-        self.deadline_exceeded();
         if let Some(err) = &self.hook_error {
             return Err(JsInspectorError::JsError(err.clone()));
-        }
-        if self.timed_out {
-            return Err(JsInspectorError::Timeout);
         }
 
         self.ensure_not_interrupted()?;
@@ -482,10 +410,6 @@ impl JsInspector {
         let result = self.reusable_db.with_scope(&state, &mut db, view, || {
             self.result_fn.call(&self.this, &[ctx.into(), self.reusable_db.value()], &mut self.ctx)
         });
-        // Report a throwing `result` the way a throwing hook is reported: one line, named.
-        let result = result.map_err(|err| {
-            with_message_suffix(err, "    in server-side tracer function 'result'", &mut self.ctx)
-        });
         self.ensure_not_interrupted()?;
         Ok(result?)
     }
@@ -498,8 +422,8 @@ impl JsInspector {
         }
     }
 
-    fn hook_errored(&mut self) -> bool {
-        self.deadline_exceeded()
+    const fn hook_errored(&self) -> bool {
+        self.hook_error.is_some()
     }
 
     fn invoke_step_hook<CTX: ContextTr<Journal: JournalExt>>(
@@ -749,15 +673,6 @@ where
     CTX: ContextTr<Journal: JournalExt>,
 {
     fn step(&mut self, interp: &mut Interpreter, context: &mut CTX) {
-        // Halting before the instruction runs ends the frame; each enclosing frame then halts at
-        // its next instruction, so the whole transaction unwinds promptly.
-        if self.past_deadline() {
-            self.step_pending = false;
-            interp
-                .bytecode
-                .set_action(InterpreterAction::new_halt(InstructionResult::Revert, interp.gas));
-            return;
-        }
         if self.check_and_halt(context, interp) || self.hook_errored() {
             return;
         }
@@ -767,7 +682,6 @@ where
             pc: interp.bytecode.pc() as u64,
             op: interp.bytecode.opcode(),
             gas: interp.gas.remaining(),
-            stack_len: interp.stack.len(),
         };
         if self.step_fn.is_none() {
             return;
@@ -795,11 +709,6 @@ where
             return;
         }
         let error = result.and_then(|result| utils::fmt_error_msg(result, TraceStyle::Geth));
-        // geth's stack errors carry the sizes involved; only `step` sees them, as `fault` never
-        // gets an error raised before the instruction runs.
-        let step_error = result.filter(|_| !is_fault).and_then(|result| {
-            pre_execution_error(result, self.fault_step.op, self.fault_step.stack_len)
-        });
         if !recorded_step {
             // Fault-only tracers expose post-execution stack and memory.
             let memory = interp.memory.context_memory();
@@ -813,7 +722,12 @@ where
         }
         if recorded_step {
             // Geth reports execution faults after the opcode's step callback.
-            self.invoke_step_hook(interp, context, false, step_error);
+            self.invoke_step_hook(
+                interp,
+                context,
+                false,
+                if is_fault { None } else { error.clone() },
+            );
             if self.check_and_halt(context, interp) || self.hook_errored() {
                 return;
             }
@@ -1097,18 +1011,9 @@ impl JsTracerObject {
             // "{}" when absent, so the documented `JSON.parse(config)` idiom works.
             let cfg = if config.is_null() { String::from("{}") } else { config.to_string() };
             let cfg = JsValue::from(js_string!(cfg));
-            setup_fn.call(&(obj.clone().into()), core::slice::from_ref(&cfg), ctx).map_err(
-                |err| {
-                    // Engine errors such as runtime limits keep their kind; a script's error is
-                    // reported on one line, named like a hook's.
-                    let err = if err.as_engine().is_some() {
-                        err
-                    } else {
-                        with_message_suffix(err, "    in server-side tracer function 'setup'", ctx)
-                    };
-                    JsInspectorError::SetupCallFailed(err)
-                },
-            )?;
+            setup_fn
+                .call(&(obj.clone().into()), core::slice::from_ref(&cfg), ctx)
+                .map_err(JsInspectorError::SetupCallFailed)?;
         }
 
         Ok(Self { obj, result_fn, fault_fn, enter_fn, exit_fn, step_fn })
@@ -1132,8 +1037,6 @@ struct FaultStep {
     pc: u64,
     op: u8,
     gas: u64,
-    /// Pre-execution stack length, for the stack errors `step` reports.
-    stack_len: usize,
 }
 
 // Amsterdam runtime gas exhaustion can halt before root hooks run.
@@ -1253,10 +1156,6 @@ pub enum JsInspectorError {
     /// Tracing was cancelled through the shared interrupt flag.
     #[error("JavaScript tracing interrupted")]
     Interrupted,
-
-    /// The trace ran past the configured wall-clock timeout.
-    #[error("execution timeout")]
-    Timeout,
 }
 
 // Geth reports validation failures through step; execution failures also invoke fault.
@@ -1321,23 +1220,6 @@ where
         _ => {}
     }
     pre_state
-}
-
-/// The message geth gives `step` for an instruction it rejects while metering, before it runs.
-///
-/// geth's stack errors carry the sizes involved, so they are rebuilt here from the opcode's
-/// arity; the other errors read as they do elsewhere.
-fn pre_execution_error(result: InstructionResult, op: u8, stack_len: usize) -> Option<String> {
-    let arity = OpCode::new(op).map(|op| (op.inputs() as usize, op.outputs() as usize));
-    match (result, arity) {
-        (InstructionResult::StackUnderflow, Some((inputs, _))) => {
-            Some(format!("stack underflow ({stack_len} <=> {inputs})"))
-        }
-        (InstructionResult::StackOverflow, Some((inputs, outputs))) => {
-            Some(format!("stack limit reached {stack_len} ({})", STACK_LIMIT + inputs - outputs))
-        }
-        _ => utils::fmt_error_msg(result, TraceStyle::Geth),
-    }
 }
 
 #[cfg(test)]
