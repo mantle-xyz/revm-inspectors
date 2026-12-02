@@ -17,3 +17,5 @@ jobs:
       id-token: write
     with:
       ensure-secure-runner: false
+    # mantle fork: the reusable workflow's secure-runner needs tempoxyz STS, which only trusts upstream repos
+    if: github.repository == 'paradigmxyz/revm-inspectors'
