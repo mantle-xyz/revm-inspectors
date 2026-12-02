@@ -15,7 +15,11 @@ mod inputs;
 #[cfg(feature = "std")]
 mod limits;
 #[cfg(feature = "std")]
+mod otterscan;
+#[cfg(feature = "std")]
 mod parity;
+#[cfg(feature = "std")]
+mod stack;
 #[cfg(feature = "js-tracer")]
 mod test_native_bigint;
 #[cfg(feature = "std")]

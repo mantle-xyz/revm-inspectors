@@ -303,15 +303,17 @@ impl DebugInspector {
                 *inspector = MuxInspector::try_from_config(config.clone())?;
             }
             #[cfg(feature = "js-tracer")]
-            Self::Js(inspector) => {
-                *inspector = inspector.try_clone()?.into();
-            }
+            Self::Js(inspector) => inspector.fuse()?,
         }
 
         Ok(())
     }
 
     /// Should be invoked after each transaction to obtain the resulting [`GethTrace`].
+    ///
+    /// Call traces, including those in a mux trace, recover the transaction root when runtime
+    /// gas charging halts before revm invokes the call/create hooks. Recovered roots report
+    /// `out of gas`; fork-specific fields remain omitted when the execution spec was not recorded.
     ///
     /// The default struct logger moves the recorded stack snapshots into the result, so calling
     /// this again before [`Self::fuse`] returns struct logs without stacks.
@@ -336,6 +338,7 @@ impl DebugInspector {
         let res = match self {
             Self::FourByte(inspector) => FourByteFrame::from(&*inspector).into(),
             Self::CallTracer(inspector, config) => {
+                inspector.recover_runtime_oog_root(tx_env, &res.result);
                 inspector.set_transaction_gas_limit(tx_env.gas_limit());
                 inspector.set_transaction_caller(tx_env.caller());
                 inspector
@@ -360,11 +363,7 @@ impl DebugInspector {
             }
             .into(),
             Self::Mux(inspector, _) => {
-                // The wrapped tracers need the same transaction-level root frame every other
-                // branch here sets, otherwise e.g. `callTracer` reports a different `gas` under
-                // `muxTracer` than it does on its own.
-                inspector.set_transaction_gas_limit(tx_env.gas_limit());
-                inspector.set_transaction_caller(tx_env.caller());
+                inspector.finalize_transaction(tx_env, &res.result);
                 inspector
                     .try_into_mux_frame(res, db, tx_info)
                     .map_err(DebugInspectorError::Database)?

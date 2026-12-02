@@ -44,10 +44,51 @@ pub(crate) fn fmt_error_msg(res: InstructionResult, kind: TraceStyle) -> Option<
         InstructionResult::InvalidOperandOOG => {
             if kind.is_parity() { "Out of gas" } else { "out of gas: invalid operand" }.to_string()
         }
-        InstructionResult::OpcodeNotFound => {
+        InstructionResult::CreateContractSizeLimit => {
+            if kind.is_parity() { "Out of gas" } else { "max code size exceeded" }.to_string()
+        }
+        InstructionResult::CreateInitCodeSizeLimit => {
+            if kind.is_parity() { "Out of gas" } else { "max initcode size exceeded" }.to_string()
+        }
+        // `InvalidImmediateEncoding` is a DUPN/SWAPN immediate geth rejects as an invalid opcode;
+        // EXTDELEGATECALL is an undefined opcode without EOF.
+        InstructionResult::OpcodeNotFound
+        | InstructionResult::NotActivated
+        | InstructionResult::InvalidImmediateEncoding
+        | InstructionResult::InvalidExtDelegateCallTarget => {
             if kind.is_parity() { "Bad instruction" } else { "invalid opcode" }.to_string()
         }
+        InstructionResult::StackUnderflow => {
+            if kind.is_parity() { "Stack underflow" } else { "stack underflow" }.to_string()
+        }
         InstructionResult::StackOverflow => "Out of stack".to_string(),
+        InstructionResult::StateChangeDuringStaticCall
+        | InstructionResult::CallNotAllowedInsideStatic => {
+            if kind.is_parity() { "Mutable Call In Static Context" } else { "write protection" }
+                .to_string()
+        }
+        InstructionResult::OutOfOffset => {
+            if kind.is_parity() { "Out of bounds" } else { "return data out of bounds" }.to_string()
+        }
+        InstructionResult::CreateContractStartingWithEF
+        | InstructionResult::CreateInitCodeStartingEF00
+        | InstructionResult::InvalidEOFInitCode => {
+            if kind.is_parity() { "Invalid code" } else { "invalid code: must not begin with 0xef" }
+                .to_string()
+        }
+        InstructionResult::CreateCollision => if kind.is_parity() {
+            "Contract address collision"
+        } else {
+            "contract address collision"
+        }
+        .to_string(),
+        InstructionResult::NonceOverflow => {
+            if kind.is_parity() { "Nonce overflow" } else { "nonce uint64 overflow" }.to_string()
+        }
+        InstructionResult::CallTooDeep => {
+            if kind.is_parity() { "Max call depth exceeded" } else { "max call depth exceeded" }
+                .to_string()
+        }
         InstructionResult::InvalidJump => {
             if kind.is_parity() { "Bad jump destination" } else { "invalid jump destination" }
                 .to_string()
@@ -64,69 +105,13 @@ pub(crate) fn fmt_error_msg(res: InstructionResult, kind: TraceStyle) -> Option<
             "out of gas: not enough gas for reentrancy sentry"
         }
         .to_string(),
-        InstructionResult::CallTooDeep => {
-            if kind.is_parity() { "Out of gas" } else { "max call depth exceeded" }.to_string()
-        }
-        InstructionResult::CallNotAllowedInsideStatic
-        | InstructionResult::StateChangeDuringStaticCall => {
-            if kind.is_parity() { "Mutable call in static context" } else { "write protection" }
-                .to_string()
-        }
-        InstructionResult::NotActivated => {
-            if kind.is_parity() { "Bad instruction" } else { "invalid opcode" }.to_string()
-        }
-        InstructionResult::StackUnderflow => {
-            if kind.is_parity() { "Stack underflow" } else { "stack underflow" }.to_string()
-        }
-        InstructionResult::OutOfOffset => {
-            if kind.is_parity() { "Out of bounds" } else { "return data out of bounds" }.to_string()
-        }
-        InstructionResult::CreateCollision => if kind.is_parity() {
-            "Contract address collision"
-        } else {
-            "contract address collision"
-        }
-        .to_string(),
-        InstructionResult::NonceOverflow => {
-            if kind.is_parity() { "Nonce overflow" } else { "nonce uint64 overflow" }.to_string()
-        }
-        InstructionResult::CreateContractSizeLimit => {
-            if kind.is_parity() { "Out of bounds" } else { "max code size exceeded" }.to_string()
-        }
-        // Only a CREATE raises this, and geth checks it while metering, which wraps the error
-        // in `ErrOutOfGas`.
-        InstructionResult::CreateInitCodeSizeLimit => if kind.is_parity() {
-            "Out of bounds"
-        } else {
-            "out of gas: max initcode size exceeded"
-        }
-        .to_string(),
-        InstructionResult::CreateContractStartingWithEF
-        | InstructionResult::CreateInitCodeStartingEF00 => if kind.is_parity() {
-            "Bad instruction"
-        } else {
-            "invalid code: must not begin with 0xef"
-        }
-        .to_string(),
-        InstructionResult::InvalidEOFInitCode => {
-            if kind.is_parity() { "Bad instruction" } else { "invalid eof init code" }.to_string()
-        }
-        InstructionResult::InvalidExtDelegateCallTarget => {
-            if kind.is_parity() { "Bad instruction" } else { "invalid extdelegatecall target" }
-                .to_string()
-        }
-        InstructionResult::InvalidImmediateEncoding => {
-            if kind.is_parity() { "Bad instruction" } else { "invalid immediate encoding" }
-                .to_string()
-        }
         InstructionResult::OverflowPayment => {
-            if kind.is_parity() { "Overflow payment" } else { "overflow payment" }.to_string()
+            if kind.is_parity() { "Payment overflow" } else { "payment overflow" }.to_string()
         }
         InstructionResult::FatalExternalError => {
-            if kind.is_parity() { "Internal error" } else { "fatal external error" }.to_string()
+            if kind.is_parity() { "Fatal external error" } else { "fatal external error" }
+                .to_string()
         }
-        // Success codes never reach here: `is_ok()` returned above. Listed so the match stays
-        // exhaustive and a new revm variant breaks the build instead of printing a Rust type name.
         InstructionResult::Stop
         | InstructionResult::Return
         | InstructionResult::SelfDestruct
@@ -168,13 +153,14 @@ pub(crate) fn load_account_code<DB: DatabaseRef>(
     db: DB,
     db_acc: &revm::state::AccountInfo,
 ) -> Option<Bytes> {
-    db_acc.code.as_ref().map(|code| code.original_bytes()).or_else(|| {
-        if db_acc.code_hash == KECCAK_EMPTY {
-            None
-        } else {
-            db.code_by_hash_ref(db_acc.code_hash).ok().map(|code| code.original_bytes())
-        }
-    })
+    if db_acc.code_hash == KECCAK_EMPTY {
+        return None;
+    }
+    db_acc
+        .code
+        .as_ref()
+        .map(|code| code.original_bytes())
+        .or_else(|| db.code_by_hash_ref(db_acc.code_hash).ok().map(|code| code.original_bytes()))
 }
 
 /// Returns a non-empty revert reason if the output is a revert/error.
@@ -291,5 +277,37 @@ mod tests {
                 "0x2000000000000000000000000000000000000000000000000000000000000000".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn fmt_error_msg_has_a_phrase_for_every_halt() {
+        let cases = [
+            (InstructionResult::InvalidImmediateEncoding, "Bad instruction", "invalid opcode"),
+            (InstructionResult::InvalidExtDelegateCallTarget, "Bad instruction", "invalid opcode"),
+            (
+                InstructionResult::CreateInitCodeStartingEF00,
+                "Invalid code",
+                "invalid code: must not begin with 0xef",
+            ),
+            (
+                InstructionResult::InvalidEOFInitCode,
+                "Invalid code",
+                "invalid code: must not begin with 0xef",
+            ),
+            (InstructionResult::OverflowPayment, "Payment overflow", "payment overflow"),
+            (InstructionResult::FatalExternalError, "Fatal external error", "fatal external error"),
+        ];
+        for (res, parity, geth) in cases {
+            assert_eq!(fmt_error_msg(res, TraceStyle::Parity).as_deref(), Some(parity), "{res:?}");
+            assert_eq!(fmt_error_msg(res, TraceStyle::Geth).as_deref(), Some(geth), "{res:?}");
+        }
+        for res in [
+            InstructionResult::Stop,
+            InstructionResult::Return,
+            InstructionResult::SelfDestruct,
+            InstructionResult::Suspend,
+        ] {
+            assert_eq!(fmt_error_msg(res, TraceStyle::Geth), None, "{res:?}");
+        }
     }
 }

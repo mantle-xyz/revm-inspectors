@@ -1,11 +1,10 @@
 [package]
 name = "revm-inspectors"
 description = "Revm inspector implementations"
-version = "0.43.0"
+version = "0.44.3"
 edition = "2021"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"
-homepage = "https://github.com/paradigmxyz/revm-inspectors"
 repository = "https://github.com/paradigmxyz/revm-inspectors"
 categories = ["cryptography"]
 keywords = ["ethereum", "evm", "inspectors", "tracing", "debugging"]
@@ -38,7 +37,7 @@ alloy-primitives = { version = "1.4", default-features = false, features = [
     "map",
 ] }
 # [MANTLE] Mantle revm fork, pinned by tag; must match reth's revm source (D6).
-revm = { git = "https://github.com/mantle-xyz/revm", tag = "v119-mantle.1", default-features = false }
+revm = { git = "https://github.com/mantle-xyz/revm", tag = "v120-mantle.1", default-features = false }
 
 anstyle = { version = "1.0", optional = true }
 colorchoice = "1.0"
@@ -49,8 +48,9 @@ serde = { version = "1", optional = true, features = ["derive"] }
 serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
 
 # js-tracer
-boa_engine = { version = "0.21", optional = true }
-boa_gc = { version = "0.21", optional = true }
+boa_engine = { version = "0.22", optional = true }
+boa_gc = { version = "0.22", optional = true }
+ruint = { version = "1.18", optional = true, default-features = false }
 
 [dev-dependencies]
 alloy-hardforks = "0.4"
@@ -73,4 +73,4 @@ std = [
     "thiserror/std",
 ]
 serde = ["dep:serde", "revm/serde"]
-js-tracer = ["std", "dep:boa_engine", "dep:boa_gc"]
+js-tracer = ["std", "dep:boa_engine", "dep:boa_gc", "dep:ruint"]

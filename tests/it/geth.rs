@@ -1,4 +1,8 @@
 //! Geth tests
+
+mod consistency;
+mod runtime_oog;
+
 use crate::utils::deploy_contract;
 use alloy_primitives::{address, hex, map::HashMap, Address, Bytes, TxKind, B256, U256};
 use alloy_rpc_types_eth::TransactionInfo;
@@ -1493,160 +1497,6 @@ fn test_geth_calltracer_logs_delegatecall() {
     );
 }
 
-/// A tracer wrapped in `muxTracer` must describe the root frame exactly as it does on its own.
-///
-/// `gas` and `from` on the root frame are transaction-level values that every other
-/// `DebugInspector` branch installs before building its frame; the mux branch used to skip it,
-/// so the same `callTracer` reported the EVM's inner gas once wrapped.
-#[test]
-fn test_geth_mux_call_tracer_matches_standalone() {
-    let account = address!("1000000000000000000000000000000000000001");
-    let caller = address!("1000000000000000000000000000000000000002");
-    let gas_limit = 1_000_000;
-
-    fn root_call_frame(
-        opts: GethDebugTracingOptions,
-        account: Address,
-        caller: Address,
-        gas_limit: u64,
-    ) -> GethTrace {
-        let context =
-            Context::mainnet().with_db(CacheDB::<EmptyDB>::default()).modify_db_chained(|db| {
-                db.insert_account_info(
-                    account,
-                    AccountInfo {
-                        // PUSH1 1, PUSH1 0, MSTORE, STOP
-                        code: Some(Bytecode::new_raw(hex!("600160005200").into())),
-                        ..Default::default()
-                    },
-                );
-            });
-
-        let mut inspector = DebugInspector::new(opts).unwrap();
-        let mut evm = context.build_mainnet().with_inspector(&mut inspector);
-        let res = evm
-            .inspect_tx(TxEnv {
-                caller,
-                gas_limit,
-                kind: TransactTo::Call(account),
-                ..Default::default()
-            })
-            .unwrap();
-        assert!(res.result.is_success(), "{res:#?}");
-
-        let (ctx, inspector) = evm.ctx_inspector();
-        let tx_env = ctx.tx().clone();
-        let block_env = ctx.block().clone();
-        inspector.get_result(None, &tx_env, &block_env, &res, ctx.db_mut()).unwrap()
-    }
-
-    let call_config = CallConfig { only_top_call: Some(true), with_log: Some(false) };
-
-    let standalone = match root_call_frame(
-        GethDebugTracingOptions::call_tracer(call_config),
-        account,
-        caller,
-        gas_limit,
-    ) {
-        GethTrace::CallTracer(frame) => frame,
-        other => panic!("expected CallTracer, got {other:?}"),
-    };
-
-    let mux_config = MuxConfig(HashMap::from_iter([(
-        GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::CallTracer),
-        Some(GethDebugTracerConfig(serde_json::to_value(call_config).unwrap())),
-    )]));
-    let muxed = match root_call_frame(
-        GethDebugTracingOptions::mux_tracer(mux_config),
-        account,
-        caller,
-        gas_limit,
-    ) {
-        GethTrace::MuxTracer(frame) => match frame.0
-            [&GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::CallTracer)]
-            .clone()
-        {
-            GethTrace::CallTracer(frame) => frame,
-            other => panic!("expected CallTracer inside the mux frame, got {other:?}"),
-        },
-        other => panic!("expected MuxTracer, got {other:?}"),
-    };
-
-    // The transaction's gas limit, not what the EVM had left after the intrinsic cost.
-    assert_eq!(standalone.gas, gas_limit);
-    assert_eq!(muxed.gas, standalone.gas);
-    assert_eq!(muxed.from, standalone.from);
-    assert_eq!(muxed.gas_used, standalone.gas_used);
-}
-
-/// `flatCallTracer` must report the same root `gasUsed` as `callTracer`: the transaction's gas
-/// used, intrinsic cost included, whether it runs on its own or inside `muxTracer`.
-#[test]
-fn test_geth_flat_call_tracer_root_gas_used_matches_call_tracer() {
-    let account = address!("1000000000000000000000000000000000000001");
-    let caller = address!("1000000000000000000000000000000000000002");
-
-    fn trace(opts: GethDebugTracingOptions, account: Address, caller: Address) -> (GethTrace, u64) {
-        let context =
-            Context::mainnet().with_db(CacheDB::<EmptyDB>::default()).modify_db_chained(|db| {
-                db.insert_account_info(
-                    account,
-                    AccountInfo {
-                        // PUSH1 1, PUSH1 0, MSTORE, STOP
-                        code: Some(Bytecode::new_raw(hex!("600160005200").into())),
-                        ..Default::default()
-                    },
-                );
-            });
-
-        let mut inspector = DebugInspector::new(opts).unwrap();
-        let mut evm = context.build_mainnet().with_inspector(&mut inspector);
-        let res = evm
-            .inspect_tx(TxEnv {
-                caller,
-                gas_limit: 1_000_000,
-                kind: TransactTo::Call(account),
-                ..Default::default()
-            })
-            .unwrap();
-        assert!(res.result.is_success(), "{res:#?}");
-
-        let (ctx, inspector) = evm.ctx_inspector();
-        let tx_env = ctx.tx().clone();
-        let block_env = ctx.block().clone();
-        let trace = inspector.get_result(None, &tx_env, &block_env, &res, ctx.db_mut()).unwrap();
-        (trace, res.result.tx_gas_used())
-    }
-
-    fn flat_root_gas_used(trace: GethTrace) -> u64 {
-        match trace {
-            GethTrace::FlatCallTracer(traces) => {
-                traces[0].trace.result.as_ref().expect("root call has a result").gas_used()
-            }
-            other => panic!("expected FlatCallTracer, got {other:?}"),
-        }
-    }
-
-    let flat_type = GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::FlatCallTracer);
-
-    let (call, tx_gas_used) =
-        trace(GethDebugTracingOptions::call_tracer(CallConfig::default()), account, caller);
-    let GethTrace::CallTracer(call) = call else { panic!("expected CallTracer, got {call:?}") };
-    assert_eq!(call.gas_used, U256::from(tx_gas_used));
-
-    let (flat, _) =
-        trace(GethDebugTracingOptions::default().with_tracer(flat_type.clone()), account, caller);
-    assert_eq!(flat_root_gas_used(flat), tx_gas_used);
-
-    let mux_config = MuxConfig(HashMap::from_iter([(
-        flat_type.clone(),
-        Some(GethDebugTracerConfig(serde_json::to_value(FlatCallConfig::default()).unwrap())),
-    )]));
-    let (muxed, _) = trace(GethDebugTracingOptions::mux_tracer(mux_config), account, caller);
-    let GethTrace::MuxTracer(mut frame) = muxed else { panic!("expected MuxTracer") };
-    assert_eq!(flat_root_gas_used(frame.0.remove(&flat_type).unwrap()), tx_gas_used);
-}
-
 /// Execute real bytecode and compare capped capture with the complete execution.
 #[test]
 fn test_geth_opcode_limit() {
@@ -1815,6 +1665,89 @@ fn test_geth_opcode_limit_end_to_end() {
         assert_eq!(calls["calls"].as_array().unwrap().len(), 1);
         assert_eq!(run(json!({ "tracer": "callTracer", "limit": 2 })).0, calls);
     }
+}
+
+#[test]
+fn test_geth_execution_out_of_gas_is_not_runtime_out_of_gas() {
+    let recipient = address!("1000000000000000000000000000000000000002");
+    for spec in [SpecId::OSAKA, SpecId::AMSTERDAM] {
+        let context = Context::mainnet()
+            .with_db(CacheDB::<EmptyDB>::default())
+            .modify_cfg_chained(|cfg| cfg.set_spec_and_mainnet_gas_params(spec))
+            .modify_db_chained(|db| {
+                // JUMPDEST PUSH1 0 JUMP loops until execution gas is exhausted.
+                db.insert_account_info(
+                    recipient,
+                    AccountInfo {
+                        code: Some(Bytecode::new_raw(hex!("5b600056").into())),
+                        ..Default::default()
+                    },
+                );
+            });
+        let mut inspector =
+            DebugInspector::new(GethDebugTracingOptions::call_tracer(CallConfig::default()))
+                .unwrap();
+        let mut evm = context.build_mainnet().with_inspector(&mut inspector);
+        let res = evm
+            .inspect_tx(TxEnv {
+                kind: TxKind::Call(recipient),
+                gas_limit: 50_000,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(res.result.is_halt());
+        let (ctx, inspector) = evm.ctx_inspector();
+        let DebugInspector::CallTracer(inner, _) = &*inspector else {
+            panic!("expected call tracer");
+        };
+        assert!(inner.traces().nodes()[0].trace.status.is_some());
+        let tx = ctx.tx().clone();
+        let block = ctx.block().clone();
+        let trace = inspector.get_result(None, &tx, &block, &res, ctx.db_mut()).unwrap();
+        let GethTrace::CallTracer(frame) = trace else { panic!("expected call trace") };
+        assert_eq!(frame.to, Some(recipient));
+        assert_eq!(frame.error.as_deref(), Some("out of gas"));
+        let amsterdam = spec == SpecId::AMSTERDAM;
+        assert_eq!(frame.execution_gas_used, amsterdam.then_some(U256::from(50_000)));
+        assert_eq!(frame.state_gas_used, amsterdam.then_some(U256::ZERO));
+    }
+}
+
+#[test]
+fn test_geth_mux_root_gas_at_state_gas_boundary() {
+    let caller = address!("1000000000000000000000000000000000000001");
+    let recipient = address!("1000000000000000000000000000000000000002");
+    let context = Context::mainnet()
+        .with_db(CacheDB::<EmptyDB>::default())
+        .modify_cfg_chained(|cfg| cfg.set_spec_and_mainnet_gas_params(SpecId::AMSTERDAM))
+        .modify_db_chained(|db| {
+            db.insert_account_info(caller, AccountInfo::from_balance(U256::from(1_000_000)));
+        });
+    let options = serde_json::json!({
+        "tracer": "muxTracer",
+        "tracerConfig": { "callTracer": {} },
+    });
+    let mut inspector = DebugInspector::new(serde_json::from_value(options).unwrap()).unwrap();
+    let mut evm = context.build_mainnet().with_inspector(&mut inspector);
+    let res = evm
+        .inspect_tx(TxEnv {
+            caller,
+            kind: TxKind::Call(recipient),
+            value: U256::ONE,
+            gas_limit: 204_600,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(res.result.is_success(), "{res:?}");
+    assert_eq!(res.result.tx_gas_used(), 204_600);
+    let (ctx, inspector) = evm.ctx_inspector();
+    let tx = ctx.tx().clone();
+    let block = ctx.block().clone();
+    let trace = inspector.get_result(None, &tx, &block, &res, ctx.db_mut()).unwrap();
+    let frame = serde_json::to_value(trace).unwrap();
+    assert_eq!(frame["callTracer"]["gas"], serde_json::json!(U256::from(tx.gas_limit)));
+    assert_eq!(frame["callTracer"]["gasUsed"], serde_json::json!(U256::from(204_600)));
+    assert_eq!(frame["callTracer"].get("error"), None);
 }
 
 #[test]

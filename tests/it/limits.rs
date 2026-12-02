@@ -55,7 +55,7 @@ fn limited(config: TracingInspectorConfig, bytes: usize) -> TracingInspector {
 fn step_budget_aborts_at_recording_boundaries() {
     let config = TracingInspectorConfig::all();
     for code in [
-        // Repeated CALLs.
+        // Repeated CALLs, including memory deltas recorded when the parent resumes.
         &hex!("60055b5f5f6104005f5f604361fffff150600190038060025760205ff3")[..],
         // CREATE with initcode returning one byte of runtime code.
         &hex!("6960fe5f5360015ff300005f52600a60165ff000")[..],
@@ -111,8 +111,9 @@ fn input_budget_survives_reset() {
 #[test]
 fn only_new_byte_buffers_are_charged() {
     let config = TracingInspectorConfig::none();
-    // Root input and output are shared Bytes clones, not new byte buffers.
-    let (inspector, result) = run(&hex!("6104005ff3"), limited(config.set_record_inputs(true), 0));
+    // Root input, output and bytecode are shared Bytes clones, not new byte buffers.
+    let (inspector, result) =
+        run(&hex!("6104005ff3"), limited(config.set_record_inputs(true).set_bytecode(true), 0));
     assert!(result.unwrap().is_success());
     assert_eq!(inspector.recorded_bytes(), 0);
 
@@ -121,6 +122,7 @@ fn only_new_byte_buffers_are_charged() {
     let config = config.steps();
     for (config, bytes) in [
         (config.memory_snapshots(), 32),
+        (config.set_step_deltas(true), 32),
         (config.record_immediate_bytes(), 3),
         (config.stack_snapshots(), 0),
     ] {
